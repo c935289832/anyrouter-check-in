@@ -259,7 +259,11 @@
 
 - `anyrouter`：
   - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `login_path: "/sign-in"`
+  - `sign_in_path: "/api/user/checkin"`
+  - 邮箱密码登录后自动获取 Bearer access token；旧版 session Cookie 无法单独完成新版认证。
+  - 在同一浏览器会话内查询余额和签到，保持认证、TLS 与 WAF 状态一致。
+  - 签到前查询当天状态，成功后再次确认；当天已签到则跳过提交。
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）

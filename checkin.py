@@ -210,7 +210,8 @@ async def login_with_credentials(
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
 		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
+		auth_headers: dict[str, str] = {}
+		user_profile = await verify_browser_login(page, console_url, timeout_ms, auth_headers=auth_headers)
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
@@ -231,8 +232,15 @@ async def login_with_credentials(
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
-		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		browser_page = page if provider_name == 'anyrouter' and auth_headers.get('Authorization') else None
+		if browser_page is None:
+			await context.close()
+		return BrowserLoginResult(
+			cookies=all_cookies,
+			api_user=api_user,
+			access_token=auth_headers.get('Authorization', '').removeprefix('Bearer ') or None,
+			browser_page=browser_page,
+		)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -296,6 +304,44 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
 	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
+	if provider_config.name == 'anyrouter' and provider_config.sign_in_path == '/api/user/checkin':
+		status = client.get(sign_in_url, headers=checkin_headers, timeout=30)
+		try:
+			state = status.json()
+		except json.JSONDecodeError:
+			print(f'[FAILED] {account_name}: Check-in status returned invalid JSON (HTTP {status.status_code})')
+			return False
+		if status.status_code != 200 or state.get('success') is not True:
+			print(f'[FAILED] {account_name}: Cannot read check-in status (HTTP {status.status_code})')
+			return False
+		if not state['data']['enabled']:
+			print(f'[FAILED] {account_name}: Check-in is disabled')
+			return False
+		if state['data']['stats']['checked_in_today']:
+			print(f'[SUCCESS] {account_name}: Already checked in today')
+			return True
+		response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+		try:
+			result = response.json()
+		except json.JSONDecodeError:
+			print(f'[FAILED] {account_name}: Check-in returned invalid JSON (HTTP {response.status_code})')
+			return False
+		if response.status_code != 200 or result.get('success') is not True:
+			print(
+				f'[FAILED] {account_name}: Check-in rejected (HTTP {response.status_code}): {result.get("message", "Unknown error")}'
+			)
+			return False
+		status = client.get(sign_in_url, headers=checkin_headers, timeout=30)
+		try:
+			state = status.json()
+		except json.JSONDecodeError:
+			print(f'[FAILED] {account_name}: Cannot confirm check-in status')
+			return False
+		if status.status_code == 200 and state.get('success') is True and state['data']['stats']['checked_in_today']:
+			print(f'[SUCCESS] {account_name}: Check-in successful and confirmed!')
+			return True
+		print(f'[FAILED] {account_name}: Check-in response was successful but today is not confirmed')
+		return False
 	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
@@ -414,6 +460,7 @@ async def _check_in_account_once(
 	# 邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
+	access_token: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
@@ -427,8 +474,16 @@ async def _check_in_account_once(
 			fresh_profile=fresh_profile,
 		)
 		if login_result:
+			if login_result.browser_page is not None:
+				try:
+					return await run_browser_check_in_requests(
+						login_result.browser_page, account_name, provider_config, login_result.access_token
+					)
+				finally:
+					await login_result.browser_page.context.close()
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			access_token = login_result.access_token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -452,8 +507,69 @@ async def _check_in_account_once(
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token=access_token,
 		use_proxy=provider_config.use_proxy,
 	)
+
+
+async def run_browser_check_in_requests(page, account_name: str, provider_config, access_token: str | None):
+	"""在认证浏览器内签到，保持 Cookie、TLS 和 WAF 会话一致。"""
+	try:
+		result = await page.evaluate(
+			"""async ({userPath, checkinPath, authorization}) => {
+				const request = async (path, method = 'GET') => {
+					const response = await fetch(path, {
+						method, credentials: 'include', headers: {Authorization: authorization},
+						signal: AbortSignal.timeout(30000)
+					});
+					if (!response.headers.get('content-type')?.includes('application/json')) {
+						throw new Error(`HTTP ${response.status}: non-JSON response`);
+					}
+					const body = await response.json();
+					if (!response.ok || body.success !== true) {
+						throw new Error(`HTTP ${response.status}: ${body.message || 'Request rejected'}`);
+					}
+					return body.data;
+				};
+				const before = await request(userPath);
+				const status = await request(checkinPath);
+				if (!status.enabled) return {success: false, reason: 'Check-in is disabled'};
+				if (status.stats.checked_in_today) {
+					return {success: true, reason: 'Already checked in today', before, after: before};
+				}
+				await request(checkinPath, 'POST');
+				const confirmed = await request(checkinPath);
+				if (!confirmed.stats.checked_in_today) {
+					return {success: false, reason: 'Check-in was not confirmed'};
+				}
+				const after = await request(userPath);
+				return {success: true, reason: 'Check-in successful and confirmed', before, after};
+			}""",
+			{
+				'userPath': provider_config.user_info_path,
+				'checkinPath': provider_config.sign_in_path,
+				'authorization': f'Bearer {access_token}',
+			},
+		)
+		print(f'[{"SUCCESS" if result["success"] else "FAILED"}] {account_name}: {result["reason"]}')
+		if not result['success']:
+			return False, None, None
+		balances = []
+		for key in ('before', 'after'):
+			quota = round(result[key]['quota'] / 500000, 2)
+			used_quota = round(result[key]['used_quota'] / 500000, 2)
+			balances.append(
+				{
+					'success': True,
+					'quota': quota,
+					'used_quota': used_quota,
+					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+				}
+			)
+		return True, balances[0], balances[1]
+	except Exception as exc:
+		print(f'[FAILED] {account_name}: Browser check-in failed: {exc}')
+		return False, None, None
 
 
 def run_check_in_requests(
@@ -463,6 +579,7 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -497,6 +614,8 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+			if access_token:
+				headers['Authorization'] = f'Bearer {access_token}'
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)

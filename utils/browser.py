@@ -6,10 +6,11 @@ import asyncio
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -143,6 +144,8 @@ _OPEN_EMAIL_FORM_JS = """() => {
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	access_token: str | None = field(default=None, repr=False)
+	browser_page: Page | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -394,9 +397,9 @@ async def _parse_user_self_response(response) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
-	url = page.url.lower()
-	if CONSOLE_PATH in url:
+	"""快速判断控制台路由；最终身份由用户信息接口验证。"""
+	url = urlsplit(page.url).path.lower()
+	if any(url == path or url.startswith(f'{path}/') for path in (CONSOLE_PATH, '/dashboard', '/profile')):
 		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
@@ -427,11 +430,23 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 	return False
 
 
-async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
+async def verify_browser_login(
+	page: Page, console_url: str, timeout_ms: int, *, auth_headers: dict[str, str] | None = None
+) -> dict | None:
 	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
 	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
 	captured_profile: dict | None = None
 	verified = asyncio.Event()
+	headers = auth_headers if auth_headers is not None else {}
+	origin = urlsplit(console_url)
+
+	async def on_request(request) -> None:
+		url = urlsplit(request.url)
+		if (url.scheme, url.netloc) != (origin.scheme, origin.netloc) or not url.path.startswith('/api/'):
+			return
+		authorization = await request.header_value('authorization')
+		if authorization and authorization.startswith('Bearer '):
+			headers['Authorization'] = authorization
 
 	async def on_response(response) -> None:
 		nonlocal captured_profile
@@ -442,6 +457,7 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 			captured_profile = profile
 			verified.set()
 
+	page.on('request', on_request)
 	page.on('response', on_response)
 	try:
 		print(f'[INFO] Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
@@ -451,12 +467,26 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 		except Exception:  # nosec B110
 			pass
 
+		if captured_profile is None and headers.get('Authorization'):
+			payload = await page.evaluate(
+				"""async ({headers, timeout}) => {
+					const response = await fetch('/api/user/self', {
+						headers, credentials: 'include', signal: AbortSignal.timeout(timeout)
+					});
+					if (!response.ok) return null;
+					return response.json();
+				}""",
+				{'headers': headers, 'timeout': verify_timeout},
+			)
+			captured_profile = _extract_user_profile(payload)
+
 		if captured_profile is None:
 			try:
 				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
 			except TimeoutError:
 				pass
 	finally:
+		page.remove_listener('request', on_request)
 		page.remove_listener('response', on_response)
 
 	if captured_profile:
